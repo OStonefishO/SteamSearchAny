@@ -128,3 +128,119 @@
 
 ### 23. 一个人踩过的坑要写下来
 - 就是本文件。每次新坑 → 追加 → 提交。
+
+---
+
+### 24. Supabase 免费项目 7 天不活跃会被自动暂停
+- **现象**：`xxxx.supabase.co` 域名 DNS 解析失败（NXDOMAIN，公共 DNS 8.8.8.8 / 223.5.5.5 / 1.1.1.1 都查不到），curl 返回 `HTTP 000 Could not resolve host`。网页端所有登录/社区/好友功能全部不可用。
+- **根因**：Supabase 免费项目 7 天无访问会自动暂停（paused/inactive），暂停后域名解析会被撤掉，看起来像"项目没了"。
+- **正确做法**：
+  - 先用 Supabase Management API 查状态：`GET https://api.supabase.com/v1/projects`（Bearer 个人 access token）→ 看 `status` 是否为 `INACTIVE`
+  - 暂停的项目不要重建，直接恢复：`POST https://api.supabase.com/v1/projects/{ref}/restore`，数据都在，URL/密钥不变
+  - 恢复需要 2–5 分钟（状态 `COMING_UP` → `RESTORING` → `ACTIVE_HEALTHY`），要轮询
+  - 恢复后 PostgREST 的 schema cache 可能短暂返回 `PGRST205` 404，等几十秒或执行 `notify pgrst, 'reload schema'`
+  - **根本预防**：在 GitHub Actions 里每天对 Supabase REST 发一次查询保活（已加在 `.github/workflows/update.yml` 的 `Supabase 保活` 步骤）
+- **自检**：`node` 用 fetch 打一张表，确认返回 200；不要只用 curl（PowerShell 下 curl 的参数问题容易误判）。
+
+---
+
+## 七、资料（profiles）与账号面板
+
+### 24. `profile()` 少返回一个字段，界面就“永远保存不上”
+- **现象**：简介填好点保存，弹 toast「资料已保存」，再打开「我的账号」文本框又空了。
+- **根因**：`profile()` 只返回 `id/name/avatar/img/color`，**没返回 `bio`**。账号面板是 `DRAFT = {...profile()}` 渲染的，`DRAFT.bio` 恒为 `undefined` → `textarea` 每次都被刷成空。
+- **正确做法**：`profile()` 是本地资料的**唯一读口**，新增字段必须同步加进去（`bio: p.bio || ''`）；`apiGetProfile()` 的 `select=` 也要带上，否则 `syncProfile()` 的远端合并同样拿不到。
+- **自检**：`localStorage.setItem('lh.profile', '{"bio":"x"}')` → 调 `profile().bio` 应返回 `"x"`。
+
+### 25. `.catch(() => {})` 把云端写入失败全吞了
+- **现象**：本地看着存上了，换设备/看别人的主页还是旧资料，控制台干净得像成功了。
+- **根因**：`apiUpsertProfile(draft).catch(() => {})` —— 写失败（RLS 缺 UPDATE 策略、401、列不存在）一律静默。
+- **正确做法**：
+  - 保存按钮 `await` 云端写入，成功才关面板；失败就把原始错误翻译成人话显示在面板里（`saveErrText()`）。
+  - 写资料用 **PATCH 先更新**（`?user_email=eq.xxx` + `Prefer: return=representation`），返回空数组再走上游 upsert 建行；只靠 `ON CONFLICT` 会同时踩 INSERT 策略和中文列名两个坑。
+  - `profiles` 表必须有 `profiles_update` 策略，SQL 在 `db/profiles.sql`。
+- **自检**：登录后点保存，Network 里 PATCH `/rest/v1/profiles` 应返回 200 + 一行 JSON，而不是 `[]`。
+
+### 26. 折叠面板的状态要存在模块里，不能存在 DOM 上
+- **现象**：选完头像 → 裁剪弹窗确认 → 面板重开，刚展开的那一栏又收起来了。
+- **根因**：`openAvatarEditor()` 的 onDone 会重新 `openLogin()` 整块重渲染 DOM，任何挂在元素上的 class 都丢了。
+- **正确做法**：展开状态、未保存标记（`ACC` / `DIRTY`）放模块级变量，渲染时读回来；头像 dataURL 就地改 `draft.img`，不要新建对象（否则闭包里的 `draft` 变旧引用）。
+
+### 27. 补丁脚本"截断到某个标记再从零追加"会删掉别人后加的整段 CSS
+- **现象**：聊天窗口突然变回无样式：气泡没边框、图片按原始尺寸铺满全屏、输入框堆在消息下面。
+- **根因**：`patch-friends-tabs.mjs` 用了 `c = c.slice(0, c.indexOf('/* 好友面板（三板块固定高度） */'))` 再 `c += 新好友样式`。而聊天样式和灯箱样式是 20 分钟前**追加在文件末尾**的，正好落在被截断的区间里 → 整段被删，`community.js` 却还是新版的，于是 DOM 有了、样式没了。
+- **正确做法**：
+  - CSS **只 append，不 slice 到文件尾**；
+  - 真要替换某一段，用 `c.slice(0, start) + NEW + c.slice(end)`，且 `end` 必须取**下一段的起始标记**，不能取文件末尾；
+  - 相关样式集中在 `style.css` 末尾「好友 + 私聊」那一节，改动只许在该节内部编辑。
+- **自检**：每次改完 CSS 立刻 grep 关键类名是否还在：
+  `Select-String -Path public\style.css -Pattern 'chat-compose|msg-pics|lightbox|fr-list-grid'`
+
+---
+
+## 八、私聊 / 我的信息
+
+### 28. 异步资料 + "条数没变就不重绘" = 对方头像永远是默认 🎮
+- **现象**：聊天顶栏是对方头像，但每条消息旁边都是默认的 🎮 方块。
+- **根因**：`openChat()` 同时发起 `paintPresence()`（拉 profiles，慢）和 `load()`（拉 messages，快）。消息先渲染时 `peerProf` 还是 `null`，只能画默认头像；等资料回来，`load()` 里又有一句 `if (rows.length === lastCount) return;`，消息条数没变 → 直接 return，头像再也不会补上。
+- **正确做法**：`load(force)` 支持强制重排；`paintPresence()` 里对比 `avatar|name` 签名，一变就 `load(true)`。
+- **自检**：进私聊看历史消息左侧头像，不该是 🎮 / 空方块，除非对方真的没设头像。
+
+### 29. app.js 和 community.js 不要互相 import
+- **现象**：想在「我的信息」里点收藏卡打开游戏详情，但 `openDetail()` 在 app.js 里，两个模块都在顶层跑副作用（boot、事件绑定），互相 import 会二次执行。
+- **正确做法**：靠 `window` + `CustomEvent` 单向通信：
+  - app.js 暴露 `window.LH_FAV = { ids, has, toggle, onChange }`（收藏存 `localStorage['lighthouse.favs.v1']`，只存 id 数组）；
+  - community.js 发 `new CustomEvent('lh:openGame', { detail: { id } })` / `'lh:gotoCommunity'`，app.js 监听后自己 `openDetail()` / `switchView()`。
+- **自检**：从「我的信息」点收藏卡应打开游戏详情弹窗；点帖子应跳到「社区」并打开该帖详情。
+
+### 30. 本地 dev server 会改写 data/corpus.json，构建前必须先还原
+- **现象**：打包突然报「9815 款游戏 · 2.68 MB」（一直是 11777 款 · 6.08 MB），照这么推上线等于砍掉 2000 款。
+- **根因**：本地跑 `node server/index.mjs` 时访问 `/api/game/<不认识的 id>`，服务端会 `enrichAppIds()` 回填并**重写 `data/corpus.json` + `data/build-state.json`**；改写出来的语料是"当前快照"的规模，比已发布的语料小。
+- **正确做法**：
+  - 构建前先 `git status data`，看到 `M data/corpus.json` 就 `git checkout -- data/corpus.json data/build-state.json`；
+  - 构建后核对款数与 `dist/data/games.json` 的字节数（正常 `11777 款 / 6375364 bytes`）；
+  - 推送前和站点仓库里的 `games.json` 做一次 `Get-FileHash` 对比，一致才推。
+- **自检**：`node scripts/build-static.mjs` 输出里必须是「11777 款游戏 · 428 标签 · 6.08 MB」。
+
+### 31. 站点仓库的 games.json 有两条写入路径，别互相覆盖
+- **两条路**：① 本地 `build-static.mjs` 由 `data/corpus.json` 生成；② GitHub Action 的 `tools/sync.mjs` 直接在站点仓库里增量追加。
+- **风险**：本地构建出的 `dist/data/games.json` 若比 Action 抓到的少，`Copy-Item dist\* 站点仓库` 会把 Action 的增量盖掉。
+- **正确做法**：部署前 `Get-FileHash` 比对两边 `data/games.json`；不一致时以**款数更多**的那份为准，或干脆不覆盖 `data/`（只拷 app.js / community.js / style.css / index.html）。
+- **自检**：`git show --stat HEAD` 里 `data/games.json` 不该出现在"本次改动"里，除非确认要更新它。
+
+### 32. 新 UI 一律先在 390px 宽度下看一遍（硬规矩）
+- **背景**：站上大部分布局是给桌面写的，按钮一加大、行一加长，手机上就挤压/溢出。
+- **做法**：
+  - 新组件写完先截 390px 的图（`preview/_xxx-frame.html` 里塞 390px iframe，再用 Edge headless 截图）；
+  - 按钮 `white-space: nowrap`，窄屏缩字号/内边距；长文案在窄屏换短文案或隐藏副标题；
+  - 网格写 `repeat(auto-fit|auto-fill, minmax(140px, 1fr))`，别写死列数；
+  - 弹窗宽度一律 `min(900px, 92vw)` 这种双重约束，永远别吃满屏；
+  - 详情页/卡片里的操作按钮放在**容器内部**（`margin-left:auto` 顶到右边），不要用绝对定位往卡片外飘。
+- **自检**：390px 截图里横向不出现滚动条、按钮不出卡片边框。
+
+### 33. 排版先问三个问题：**对齐 / 等宽 / 会不会挤**
+- **现象**：顶栏三个主入口原本挂在右侧按钮群左边，`margin-left:auto` 一推，视觉上偏右、大小也不一；社区帖子标题和正文重量一样，读起来糊成一团。
+- **根因**：只想着"元素放哪儿不重叠"，没想"这组东西作为一个视觉单元是否居中、比例是否一致"。
+- **正确做法**（每次加/改 UI 都过一遍）：
+  1. **对齐**：成组的入口用绝对定位 `left:50%; transform:translate(-50%,-50%)` 居中，别靠 `margin:auto`（会被另一侧更重的元素拽偏）；居中的组要有 `@media` 回退到流式布局。
+  2. **等宽**：同一组按钮给 `min-width` + `text-align:center`，字数不同也看起来一样大。
+  3. **层级**：标题 / 正文 / 辅助信息用字号 + 颜色 + 分割线区分三层以上，不要靠"加粗"硬撑。
+  4. **会不会挤**：写之前先想 390px 下这几个东西还放得下吗；放不下就换行 / 改短文案 / 收进折叠。
+- **自检**：截一张桌面 + 一张 390px，问自己"这组东西看着是不是一个整体、有没有谁比旁边大一圈"。
+
+### 34. 任何"别人对你做的事"都要写进通知表（硬规矩）
+- **背景**：评论、点赞、好友申请早就有通知，但主页留言、主页点赞这些新互动一开始漏了，用户根本不知道自己被互动过。
+- **正确做法**：每加一个交互动作（留言 / 点赞 / 关注 / 回复 / 接受好友 / 拉黑后留言被删…），在写入成功后同步 `rest('/rest/v1/notifications', { method:'POST', body:[{ user_email: 收件人, kind, post_title, from_name, body }] })`。
+  - `kind` 统一走 `community.js` 里的 `NOTIF_KINDS` 表：`reply / like / comment / wall / plike / friend`，新类型先在表里加「图标 + 文案」，通知面板会自动认得。
+  - 自己给自己操作**不推**（`pushNotif` 内部已拦）。
+  - 推送失败一律 `.catch(() => {})`，别让通知把主流程带崩。
+- **自检**：用 A 账号给 B 留言 / 点赞主页，切 B 账号点头像旁的邮件图标，两条通知都要在，且点开有对应文案。
+
+### 35. 建表必须同时 `enable row level security` + 建策略，否则 Supabase 报 CRITICAL
+- **现象**：Supabase Advisors 里 `profile_likes` / `blocks` / `profile_photos` 三条 **RLS Disabled in Public（CRITICAL）**——任何拿到 anon key 的人都能读写删这些表。
+- **根因**：执行 SQL 时只跑了 `create table ...`，后面的 `alter table ... enable row level security` 和 `create policy` 没跟着跑（或者被截断）。
+- **正确做法**：
+  - **建表 SQL 和 RLS 必须写在同一个脚本里**，`create` 后紧跟 `enable row level security` + 三条策略（select / insert / delete 或 update）；
+  - 每张新表都过一遍 `db/fix-rls.sql` 那种「drop policy if exists → create policy」的幂等写法；
+  - 跑完用文件末尾那条 `pg_class.relrowsecurity` 自检查询确认 `rls_enabled = true` 且 `policy_count ≥ 1`。
+- **自检**：Supabase → Advisors 里这张表不该再出现 "RLS Disabled in Public"。
